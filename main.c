@@ -1,183 +1,188 @@
+#include <stdbool.h>
 #include <stdint.h>
-#include "stm32f10x.h"
+#include "uart.h"
 
-#define PIN_DC 1U
-#define PIN_RES 2U
-#define PIN_CS 4U
-#define PIN_SCK 5U
-#define PIN_MOSI 7U
+#define LINE_CAPACITY 64U
+#define OPERAND_SCALE 1000U
+#define RESULT_SCALE 1000000U
 
-void sys_delay(uint32_t ticks) {
-    for (volatile uint32_t i = 0; i < ticks; i++);
+static void write_text(const char *text)
+{
+    while (*text != '\0') {
+        UART_Write((uint8_t)*text++);
+    }
 }
 
-void SPI1_Init(void) {
-    RCC->APB2ENR |= RCC_APB2ENR_IOPAEN | RCC_APB2ENR_AFIOEN | RCC_APB2ENR_SPI1EN;
+static void write_unsigned(uint64_t value)
+{
+    char digits[20];
+    unsigned count = 0;
+    do {
+        digits[count++] = (char)('0' + value % 10U);
+        value /= 10U;
+    } while (value != 0U);
 
-    GPIOA->CRL &= ~(0xF0FF0FF0U);
-
-    GPIOA->CRL |= (0x3U << 4) | (0x3U << 8) | (0x3U << 16);
-
-    GPIOA->CRL |= (0xBU << 20) | (0xBU << 28);
-
-    GPIOA->ODR |= (1U << PIN_CS) | (1U << PIN_RES);
-
-    SPI1->CR1 = SPI_CR1_CPOL | SPI_CR1_CPHA | SPI_CR1_MSTR |
-                SPI_CR1_BR | SPI_CR1_SSM | SPI_CR1_SSI | SPI_CR1_SPE;
+    while (count != 0U) {
+        UART_Write((uint8_t)digits[--count]);
+    }
 }
 
-void SPI1_Write(uint8_t data) {
-    while (!(SPI1->SR & SPI_SR_TXE));
-
-    SPI1->DR = data;
-
-    while (!(SPI1->SR & SPI_SR_RXNE));
-    (void)SPI1->DR;
-
-    while (SPI1->SR & SPI_SR_BSY);
-}
-
-uint8_t SPI1_Read(void) {
-    while (!(SPI1->SR & SPI_SR_TXE));
-    SPI1->DR = 0;
-    while (!(SPI1->SR & SPI_SR_RXNE));
-    uint8_t data = (uint8_t)SPI1->DR;
-    while (SPI1->SR & SPI_SR_BSY);
-    return data;
-}
-
-void oled_send_cmd(uint8_t cmd) {
-    GPIOA->ODR &= ~(1U << PIN_CS);
-    GPIOA->ODR &= ~(1U << PIN_DC);
-    sys_delay(100);
-    SPI1_Write(cmd);
-    GPIOA->ODR |= (1U << PIN_CS);
-}
-
-void oled_send_data(uint8_t data) {
-    GPIOA->ODR &= ~(1U << PIN_CS);
-    GPIOA->ODR |= (1U << PIN_DC);
-    sys_delay(100);
-    SPI1_Write(data);
-    GPIOA->ODR |= (1U << PIN_CS);
-}
-
-void oled_setup(void) {
-    GPIOA->ODR &= ~(1U << PIN_RES);
-    sys_delay(50000);
-    GPIOA->ODR |= (1U << PIN_RES);
-    sys_delay(50000);
-
-    oled_send_cmd(0xAE);
-
-    oled_send_cmd(0xA8);
-    oled_send_cmd(0x3F);
-    oled_send_cmd(0xD3);
-    oled_send_cmd(0x00);
-    oled_send_cmd(0x40);
-    oled_send_cmd(0xDA);
-    oled_send_cmd(0x12);
-    oled_send_cmd(0xA4);
-    oled_send_cmd(0xA6);
-
-    oled_send_cmd(0x20);
-    oled_send_cmd(0x00);
-
-    oled_send_cmd(0x8D);
-    oled_send_cmd(0x14);
-}
-
-static const uint8_t digit_font[10][5] = {
-    {0x3E, 0x51, 0x49, 0x45, 0x3E},
-    {0x00, 0x42, 0x7F, 0x40, 0x00},
-    {0x42, 0x61, 0x51, 0x49, 0x46},
-    {0x21, 0x41, 0x45, 0x4B, 0x31},
-    {0x18, 0x14, 0x12, 0x7F, 0x10},
-    {0x27, 0x45, 0x45, 0x45, 0x39},
-    {0x3C, 0x4A, 0x49, 0x49, 0x30},
-    {0x01, 0x71, 0x09, 0x05, 0x03},
-    {0x36, 0x49, 0x49, 0x49, 0x36},
-    {0x06, 0x49, 0x49, 0x29, 0x1E}
-};
-
-static uint8_t screen_buffer[128U * 64U / 8U];
-static volatile uint8_t current_digit = 0;
-
-static void oled_draw_digit(uint8_t digit) {
-    for (uint32_t i = 0; i < sizeof(screen_buffer); i++) {
-        screen_buffer[i] = 0;
+static void write_result(int64_t result)
+{
+    if (result < 0) {
+        UART_Write('-');
+        result = -result;
     }
 
-    for (uint8_t col = 0; col < 5; col++) {
-        for (uint8_t row = 0; row < 7; row++) {
-            if (digit_font[digit][col] & (1U << row)) {
-                for (uint8_t dy = 0; dy < 6; dy++) {
-                    uint8_t y = 11U + row * 6U + dy;
-                    for (uint8_t dx = 0; dx < 6; dx++) {
-                        uint8_t x = 49U + col * 6U + dx;
-                        screen_buffer[(y / 8U) * 128U + x] |= (uint8_t)(1U << (y % 8U));
-                    }
-                }
-            }
+    uint64_t magnitude = (uint64_t)result;
+    write_unsigned(magnitude / RESULT_SCALE);
+    uint32_t fraction = (uint32_t)(magnitude % RESULT_SCALE);
+    if (fraction != 0U) {
+        UART_Write('.');
+        for (uint32_t place = RESULT_SCALE / 10U; fraction != 0U; place /= 10U) {
+            UART_Write((uint8_t)('0' + fraction / place));
+            fraction %= place;
+        }
+    }
+}
+
+static const char *skip_spaces(const char *text)
+{
+    while (*text == ' ' || *text == '\t') {
+        ++text;
+    }
+    return text;
+}
+
+static bool is_digit(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+static bool read_number(const char **cursor, int32_t *value)
+{
+    const char *p = skip_spaces(*cursor);
+    bool negative = *p == '-';
+    if (*p == '+' || *p == '-') {
+        ++p;
+    }
+
+    bool has_digit = is_digit(*p);
+    uint32_t integer = 0U;
+    while (is_digit(*p)) {
+        integer = integer * 10U + (uint32_t)(*p++ - '0');
+        if (integer > 999999U) {
+            return false;
         }
     }
 
-    oled_send_cmd(0x21);
-    oled_send_cmd(0x00);
-    oled_send_cmd(0x7F);
-    oled_send_cmd(0x22);
-    oled_send_cmd(0x00);
-    oled_send_cmd(0x07);
-
-    for (uint32_t i = 0; i < sizeof(screen_buffer); i++) {
-        oled_send_data(screen_buffer[i]);
-    }
-}
-
-void TIM1_Init(void) {
-    SystemCoreClockUpdate();
-    uint32_t timer_clock = SystemCoreClock;
-    uint32_t apb2_prescaler = (RCC->CFGR & RCC_CFGR_PPRE2) >> 11;
-
-    if (apb2_prescaler >= 4U) {
-        timer_clock >>= (apb2_prescaler - 3U);
-        timer_clock *= 2U;
+    uint32_t fraction = 0U;
+    if (*p == '.') {
+        ++p;
+        has_digit = has_digit || is_digit(*p);
+        uint32_t place = OPERAND_SCALE / 10U;
+        while (is_digit(*p)) {
+            if (place == 0U) {
+                return false;
+            }
+            fraction += (uint32_t)(*p++ - '0') * place;
+            place /= 10U;
+        }
     }
 
-    RCC->APB2ENR |= RCC_APB2ENR_TIM1EN;
-    RCC->APB2RSTR |= RCC_APB2RSTR_TIM1RST;
-    RCC->APB2RSTR &= ~RCC_APB2RSTR_TIM1RST;
-
-    TIM1->CR1 = TIM_CR1_ARPE;
-    TIM1->PSC = timer_clock / 10000U - 1U;
-    TIM1->ARR = 10000U - 1U;
-    TIM1->CNT = 0;
-    TIM1->EGR = TIM_EGR_UG;
-    TIM1->SR = 0;
-
-    NVIC_ClearPendingIRQ(TIM1_UP_IRQn);
-    NVIC_SetPriority(TIM1_UP_IRQn, 2U);
-    NVIC_EnableIRQ(TIM1_UP_IRQn);
-    TIM1->DIER = TIM_DIER_UIE;
-    TIM1->CR1 |= TIM_CR1_CEN;
-}
-
-void TIM1_UP_IRQHandler(void) {
-    if (TIM1->SR & TIM_SR_UIF) {
-        TIM1->SR = (uint16_t)~TIM_SR_UIF;
-        current_digit = (uint8_t)((current_digit + 1U) % 10U);
-        oled_draw_digit(current_digit);
+    if (!has_digit) {
+        return false;
     }
+    int32_t scaled = (int32_t)(integer * OPERAND_SCALE + fraction);
+    *value = negative ? -scaled : scaled;
+    *cursor = skip_spaces(p);
+    return true;
 }
 
-int main(void) {
-    SPI1_Init();
-    oled_setup();
-    oled_draw_digit(0);
-    oled_send_cmd(0xAF);
-    TIM1_Init();
+static void calculate(const char *expression)
+{
+    int32_t left, right;
+    if (!read_number(&expression, &left) || *expression == '\0') {
+        write_text("Error: expected A + B, A - B, A * B or A / B\r\n");
+        return;
+    }
 
-    while (1) {
-        __WFI();
+    char operation = *expression++;
+    if (!read_number(&expression, &right) || *expression != '\0') {
+        write_text("Error: expected A + B, A - B, A * B or A / B\r\n");
+        return;
+    }
+
+    int64_t result;
+    switch (operation) {
+    case '+':
+        result = ((int64_t)left + right) * OPERAND_SCALE;
+        break;
+    case '-':
+        result = ((int64_t)left - right) * OPERAND_SCALE;
+        break;
+    case '*':
+        result = (int64_t)left * right;
+        break;
+    case '/':
+        if (right == 0) {
+            write_text("Error: division by zero\r\n");
+            return;
+        }
+        result = (int64_t)left * RESULT_SCALE / right;
+        break;
+    default:
+        write_text("Error: use +, -, * or /\r\n");
+        return;
+    }
+
+    write_text("= ");
+    write_result(result);
+    write_text("\r\n");
+}
+
+int main(void)
+{
+    char line[LINE_CAPACITY];
+    unsigned length = 0;
+    bool too_long = false;
+    bool previous_cr = false;
+
+    UART_Init();
+    write_text("UART calculator (9600 8N1)\r\n> ");
+
+    for (;;) {
+        uint8_t data = UART_Read();
+        if (data == '\n' && previous_cr) {
+            previous_cr = false;
+            continue;
+        }
+        previous_cr = data == '\r';
+
+        if (data == '\r' || data == '\n') {
+            line[length] = '\0';
+            if (too_long) {
+                write_text("\r\nError: line is too long\r\n");
+            } else if (*skip_spaces(line) != '\0') {
+                write_text(line);
+                write_text("\r\n");
+                calculate(line);
+            } else {
+                write_text("\r\n");
+            }
+            length = 0;
+            too_long = false;
+            write_text("> ");
+        } else if (!too_long && (data == 8U || data == 127U)) {
+            if (length != 0U) {
+                --length;
+            }
+        } else if (!too_long && ((data >= ' ' && data <= '~') || data == '\t')) {
+            if (length == sizeof(line) - 1U) {
+                too_long = true;
+            } else {
+                line[length++] = data == '\t' ? ' ' : (char)data;
+            }
+        }
     }
 }
