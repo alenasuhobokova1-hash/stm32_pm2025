@@ -63,7 +63,8 @@ set(SOURCE_FILES
     stm32/startup/startup_stm32f10x_md.c # Choose startup file for your MCU
     stm32/system_stm32f10x.c
     syscalls/syscalls.c
-    main.c)
+    main.c
+    uart.c)
 
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/.gdbinit DESTINATION ${EXECUTABLE_OUTPUT_PATH})
 
@@ -78,7 +79,7 @@ add_library(opencm3 STATIC IMPORTED)
 add_dependencies(opencm3 opencm3_build)
 # Set location of library and it's public headers
 set_target_properties(opencm3 PROPERTIES IMPORTED_LOCATION ${OPENCM3_PATH}/lib/libopencm3_stm32f1.a INTERFACE_INCLUDE_DIRECTORIES ${OPENCM3_INC_DIRS})
-target_link_libraries(${PROJECT_NAME} opencm3)
+target_link_libraries(${PROJECT_NAME} opencm3 gcc)
 
 # Targets for make firmware in different formats
 set(BIN_TARGET "${EXECUTABLE_OUTPUT_PATH}/${TARGET_NAME}.bin")
