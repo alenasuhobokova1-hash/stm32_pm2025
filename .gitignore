@@ -11,3 +11,8 @@ CMakeCache.txt
 [M,m]akefile
 
 
+build/
+CMakeCache.txt
+cmake_install.cmake
+opencm3_build-prefix/
+CMakeFiles/
